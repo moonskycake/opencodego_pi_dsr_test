@@ -17,7 +17,7 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   WEAK_FLASH,
@@ -154,42 +154,9 @@ export default function (pi: ExtensionAPI) {
   // 依赖关系：anchor 是 enabled 的子功能（主开关 → 子开关）；
   // 模型闸门由 pendingAnchor 设置路径保证（非 deepseek 不会置位）。
   pi.on("before_provider_request", (event, ctx) => {
-    const DEBUG_LOG = fileURLToPath(new URL("./debug.log", import.meta.url));
     if (!enabled || !anchorMode) return;
     const sessionId = ctx.sessionManager.getSessionId();
-    const pending = pendingAnchor.get(sessionId);
-    try {
-      const payload = event.payload as { messages?: unknown[]; system?: unknown } | null;
-      const msgs = Array.isArray(payload?.messages) ? payload.messages : null;
-      const systemEntries = (msgs ?? [])
-        .map((m) => {
-          const e = m as { role?: string; content?: unknown };
-          return {
-            role: e?.role,
-            contentIsString: typeof e?.content === "string",
-            contentIsArray: Array.isArray(e?.content),
-            head: typeof e?.content === "string"
-              ? e.content.slice(0, 60)
-              : JSON.stringify(e?.content ?? null).slice(0, 60),
-          };
-        })
-        .filter((s) => s.role === "system" || s.role === "developer");
-      appendFileSync(
-        DEBUG_LOG,
-        JSON.stringify({
-          t: new Date().toISOString(),
-          sessionId,
-          pending,
-          topKeys: payload ? Object.keys(payload) : null,
-          msgCount: msgs?.length ?? null,
-          systemEntries,
-          payloadSystemType: payload ? typeof (payload as { system?: unknown }).system : null,
-        }) + "\n",
-      );
-    } catch {
-      /* 日志失败不影响主流程 */
-    }
-    if (!pending) return;
+    if (!pendingAnchor.get(sessionId)) return;
     pendingAnchor.delete(sessionId); // 只处理一次（首轮）
     const payload = event.payload as { messages?: unknown[]; system?: string } | null;
     if (!payload || typeof payload !== "object") return;
@@ -203,25 +170,5 @@ export default function (pi: ExtensionAPI) {
       }
     }
     if (typeof payload.system === "string") payload.system = MINIMAL_PERSONA;
-    // 替换后验证日志：确认剥离确实到达 provider payload
-    try {
-      const after = Array.isArray(payload.messages)
-        ? payload.messages
-            .filter((m) => {
-              const e = m as { role?: string };
-              return e?.role === "system" || e?.role === "developer";
-            })
-            .map((m) => {
-              const c = (m as { content?: unknown })?.content;
-              return typeof c === "string" ? c.slice(0, 60) : "(non-string)";
-            })
-        : [];
-      appendFileSync(
-        DEBUG_LOG,
-        JSON.stringify({ t: new Date().toISOString(), phase: "after-replace", systemAfter: after }) + "\n",
-      );
-    } catch {
-      /* 日志失败不影响主流程 */
-    }
   });
 }
