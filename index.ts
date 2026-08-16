@@ -117,10 +117,13 @@ export default function (pi: ExtensionAPI) {
 
     const sessionId = ctx.sessionManager.getSessionId();
     const turn = turnCount.get(sessionId) ?? 0;
-    turnCount.set(sessionId, turn + 1);
 
-    // 首轮寒暄/无任务 → 整体让位（mode-boost：deep persona 套聊天 → 长思维链）
+    // 首轮寒暄/无任务 → 整体让位（mode-boost：deep persona 套聊天 → 长思维链），
+    // 且不消耗轮次计数：锚定窗口（turn===0）留给下一个真实任务轮，
+    // 避免「首条寒暄、第 2 条才是真任务」时 anchor 永久失效。
     if (turn === 0 && isChitChat(event.prompt)) return;
+
+    turnCount.set(sessionId, turn + 1);
 
     // 锚定模式：首轮保持 Minimal-exact（persona/引导全部跳过，
     // 剥离交给 before_provider_request 完成）；第 2 轮起恢复正常注入。
