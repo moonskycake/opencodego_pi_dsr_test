@@ -33,6 +33,12 @@ export const WEAK_PRO =
   + "Before acting, decide the task type (build or fix) and adopt the matching "
   + "style: build → hands-on production; fix → inspect-and-plan.";
 
+/** 锚定模式首轮 persona（dsh-anchored-standard 的 Minimal 句，逐字一致）。
+ *  首轮只保留此句，剥离一切自动注入（AGENTS.md/记忆/其他扩展），
+ *  让首轮轨迹偏向协作深思（we）而非 standard-like（let me）。
+ *  第 2 轮起恢复完整上下文与正常 persona 注入。 */
+export const MINIMAL_PERSONA = "You are a helpful software engineer assistant.";
+
 /** 近场引导 —— 简单任务：快速收敛版（1 步零浪费）。 */
 export const GUIDE_WEAK =
   "\nRouter: classify this task (build or fix) now, then adopt the matching style — "

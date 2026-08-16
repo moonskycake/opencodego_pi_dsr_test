@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import {
   WEAK_FLASH,
   WEAK_PRO,
+  MINIMAL_PERSONA,
   GUIDE_WEAK,
   GUIDE_DEEP,
   GUIDE_BOOST,
@@ -35,21 +36,26 @@ const CONFIG_PATH = fileURLToPath(new URL("./config.json", import.meta.url));
 
 export default function (pi: ExtensionAPI) {
   let enabled = false;
+  let anchorMode = false;
   // 会话 id -> 真实用户消息轮次（session_start 时清空）
   const turnCount = new Map<string, number>();
+  // 会话 id -> 锚定模式首轮待剥离标志（before_agent_start 置位，before_provider_request 消费）
+  const pendingAnchor = new Map<string, boolean>();
 
   function loadConfig(): void {
     try {
-      const raw = readFileSync(CONFIG_PATH, "utf-8");
-      enabled = JSON.parse(raw).enabled === true;
+      const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+      enabled = raw.enabled === true;
+      anchorMode = raw.anchorMode === true;
     } catch {
       enabled = false;
+      anchorMode = false;
     }
   }
 
   function saveConfig(): void {
     try {
-      writeFileSync(CONFIG_PATH, JSON.stringify({ enabled }, null, 2), "utf-8");
+      writeFileSync(CONFIG_PATH, JSON.stringify({ enabled, anchorMode }, null, 2), "utf-8");
     } catch {
       /* 只读目录时忽略，状态本次会话有效 */
     }
@@ -57,26 +63,42 @@ export default function (pi: ExtensionAPI) {
 
   // ── 开关命令 ─────────────────────────────────────────────
   pi.registerCommand("dsr", {
-    description: "DeepSeek 思维模式路由：/dsr on|off|status（Flash 重锚 / Pro 轻量 + 近场引导）",
+    description: "DeepSeek 思维模式路由：/dsr on|off|anchor on|off|status（Flash 重锚 / Pro 轻量 + 近场引导 + 可选首轮锚定）",
     handler: async (args, ctx) => {
-      const arg = (args || "").trim().toLowerCase();
+      const parts = (args || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
       const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown";
-      if (arg === "on") {
+      const cmd = parts[0] ?? "";
+      const arg = parts[1] ?? "";
+      if (cmd === "on") {
         enabled = true;
         saveConfig();
         ctx.ui.notify(`DeepSeek router 已启用（当前模型 ${model}）`, "info");
-      } else if (arg === "off") {
+      } else if (cmd === "off") {
         enabled = false;
         saveConfig();
         ctx.ui.notify("DeepSeek router 已停用", "info");
-      } else if (arg === "status") {
+      } else if (cmd === "anchor") {
+        if (arg === "on") {
+          anchorMode = true;
+          saveConfig();
+          ctx.ui.notify("首轮锚定模式已启用（第 1 轮 Minimal persona 剥离注入，第 2 轮起恢复）", "info");
+        } else if (arg === "off") {
+          anchorMode = false;
+          saveConfig();
+          ctx.ui.notify("首轮锚定模式已停用", "info");
+        } else {
+          ctx.ui.notify(`首轮锚定模式: ${anchorMode ? "ON" : "OFF"}`, "info");
+        }
+      } else if (cmd === "status") {
         const sessionId = ctx.sessionManager.getSessionId();
+        // anchor 三态：OFF / ON（待命，需 enabled）/ ON（生效）
+        const anchorState = !anchorMode ? "OFF" : enabled ? "ON(生效)" : "ON(待命，需 enabled)";
         ctx.ui.notify(
-          `DeepSeek router: ${enabled ? "ON" : "OFF"} | 模型 ${model} | 本轮次 ${turnCount.get(sessionId) ?? 0}`,
+          `DeepSeek router: ${enabled ? "ON" : "OFF"} | anchor: ${anchorState} | 模型 ${model} | 本轮次 ${turnCount.get(sessionId) ?? 0}`,
           "info",
         );
       } else {
-        ctx.ui.notify("用法: /dsr on | off | status", "warn");
+        ctx.ui.notify("用法: /dsr on | off | anchor on | anchor off | status", "warn");
       }
     },
   });
@@ -100,6 +122,13 @@ export default function (pi: ExtensionAPI) {
     // 首轮寒暄/无任务 → 整体让位（mode-boost：deep persona 套聊天 → 长思维链）
     if (turn === 0 && isChitChat(event.prompt)) return;
 
+    // 锚定模式：首轮保持 Minimal-exact（persona/引导全部跳过，
+    // 剥离交给 before_provider_request 完成）；第 2 轮起恢复正常注入。
+    if (anchorMode && turn === 0) {
+      pendingAnchor.set(sessionId, true);
+      return;
+    }
+
     const persona = isFlashModel(modelId) ? WEAK_FLASH : WEAK_PRO;
     // 近场引导：前 2 轮按复杂度，第 3 轮起 boost 重分类
     const guide =
@@ -113,5 +142,27 @@ export default function (pi: ExtensionAPI) {
       systemPrompt: event.systemPrompt + "\n\n" + persona,
       message: { customType: "dsr-guide", content: guide, display: false },
     };
+  });
+
+  // ── 锚定模式：首轮把 system prompt 替换为 Minimal 句，剥离一切注入 ──
+  // 依赖关系：anchor 是 enabled 的子功能（主开关 → 子开关）；
+  // 模型闸门由 pendingAnchor 设置路径保证（非 deepseek 不会置位）。
+  pi.on("before_provider_request", (event, ctx) => {
+    if (!enabled || !anchorMode) return;
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (!pendingAnchor.get(sessionId)) return;
+    pendingAnchor.delete(sessionId); // 只处理一次（首轮）
+    const payload = event.payload as { messages?: unknown[]; system?: string } | null;
+    if (!payload || typeof payload !== "object") return;
+    const messages = Array.isArray(payload.messages) ? payload.messages : null;
+    if (messages) {
+      for (const entry of messages) {
+        const e = entry as { role?: string; content?: unknown } | null;
+        if (e && (e.role === "system" || e.role === "developer") && typeof e.content === "string") {
+          e.content = MINIMAL_PERSONA;
+        }
+      }
+    }
+    if (typeof payload.system === "string") payload.system = MINIMAL_PERSONA;
   });
 }
