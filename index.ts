@@ -17,7 +17,7 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   WEAK_FLASH,
@@ -125,11 +125,14 @@ export default function (pi: ExtensionAPI) {
 
     turnCount.set(sessionId, turn + 1);
 
-    // 锚定模式：首轮保持 Minimal-exact（persona/引导全部跳过，
-    // 剥离交给 before_provider_request 完成）；第 2 轮起恢复正常注入。
+    // 锚定模式：首轮 system prompt 替换为 Minimal 句（pi 原生机制：
+    // before_agent_start 返回的 systemPrompt 替换当轮，保证生效），
+    // 同时置 pendingAnchor 让 before_provider_request 兑底剥离——
+    // 防 pi-memory 等扩展在 before_agent_start 链之后追加的内容。
+    // 第 2 轮起恢复正常注入（persona + 引导）。
     if (anchorMode && turn === 0) {
       pendingAnchor.set(sessionId, true);
-      return;
+      return { systemPrompt: MINIMAL_PERSONA };
     }
 
     const persona = isFlashModel(modelId) ? WEAK_FLASH : WEAK_PRO;
@@ -151,9 +154,42 @@ export default function (pi: ExtensionAPI) {
   // 依赖关系：anchor 是 enabled 的子功能（主开关 → 子开关）；
   // 模型闸门由 pendingAnchor 设置路径保证（非 deepseek 不会置位）。
   pi.on("before_provider_request", (event, ctx) => {
+    const DEBUG_LOG = fileURLToPath(new URL("./debug.log", import.meta.url));
     if (!enabled || !anchorMode) return;
     const sessionId = ctx.sessionManager.getSessionId();
-    if (!pendingAnchor.get(sessionId)) return;
+    const pending = pendingAnchor.get(sessionId);
+    try {
+      const payload = event.payload as { messages?: unknown[]; system?: unknown } | null;
+      const msgs = Array.isArray(payload?.messages) ? payload.messages : null;
+      const systemEntries = (msgs ?? [])
+        .map((m) => {
+          const e = m as { role?: string; content?: unknown };
+          return {
+            role: e?.role,
+            contentIsString: typeof e?.content === "string",
+            contentIsArray: Array.isArray(e?.content),
+            head: typeof e?.content === "string"
+              ? e.content.slice(0, 60)
+              : JSON.stringify(e?.content ?? null).slice(0, 60),
+          };
+        })
+        .filter((s) => s.role === "system" || s.role === "developer");
+      appendFileSync(
+        DEBUG_LOG,
+        JSON.stringify({
+          t: new Date().toISOString(),
+          sessionId,
+          pending,
+          topKeys: payload ? Object.keys(payload) : null,
+          msgCount: msgs?.length ?? null,
+          systemEntries,
+          payloadSystemType: payload ? typeof (payload as { system?: unknown }).system : null,
+        }) + "\n",
+      );
+    } catch {
+      /* 日志失败不影响主流程 */
+    }
+    if (!pending) return;
     pendingAnchor.delete(sessionId); // 只处理一次（首轮）
     const payload = event.payload as { messages?: unknown[]; system?: string } | null;
     if (!payload || typeof payload !== "object") return;
@@ -167,5 +203,25 @@ export default function (pi: ExtensionAPI) {
       }
     }
     if (typeof payload.system === "string") payload.system = MINIMAL_PERSONA;
+    // 替换后验证日志：确认剥离确实到达 provider payload
+    try {
+      const after = Array.isArray(payload.messages)
+        ? payload.messages
+            .filter((m) => {
+              const e = m as { role?: string };
+              return e?.role === "system" || e?.role === "developer";
+            })
+            .map((m) => {
+              const c = (m as { content?: unknown })?.content;
+              return typeof c === "string" ? c.slice(0, 60) : "(non-string)";
+            })
+        : [];
+      appendFileSync(
+        DEBUG_LOG,
+        JSON.stringify({ t: new Date().toISOString(), phase: "after-replace", systemAfter: after }) + "\n",
+      );
+    } catch {
+      /* 日志失败不影响主流程 */
+    }
   });
 }
