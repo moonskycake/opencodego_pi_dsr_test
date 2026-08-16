@@ -1,0 +1,72 @@
+# deepseek-router for Pi (opencode-go)
+
+> Pi 版 DeepSeek 思维模式路由：让 opencode-go 的 DeepSeek V4 Flash 从「鬼模式」（思考浅、草草动手）切换到「神模式」（深度规划、高质量交付）。
+
+## 这是什么
+
+一个 [Pi coding agent](https://github.com/earendil-works/pi-mono) 扩展。把 [dsh-routing-suite](https://github.com/yjh051108/dsh-routing-suite) 研究里为 DeepSeek 模型标定的最优引导（P11/P23/P24 实测），用 pi 原生扩展机制实现：
+
+- **Flash** → 重锚 persona（分类 + 回顾 + 反跑题 + 深度思考 + 决策闭环），单任务完成率 0% → 100%（P23）
+- **Pro** → 轻量 persona（spec 句 + 分类指令），P24 实测 Pro 加锚反而有害
+- **近场引导** → 每条用户消息后注入一条固定引导（简单任务快速收敛 / 复杂任务有向深度 / 第 3 轮起重分类）
+- **寒暄让位** → 首条消息是聊天时不注入（mode-boost 实测：persona 套在聊天上 → 长思维链）
+
+## 安装
+
+```bash
+# 复制到 pi 全局扩展目录（或任意 data/agent/extensions 下的同名目录）
+cp -r deepseek-router $PI_CODING_AGENT_DIR/extensions/
+# 重启 pi
+```
+
+零 npm 依赖，只用 Node 内置模块 + pi 类型导入，跨平台（Windows/macOS/Linux）直接复制即用。
+
+## 使用
+
+```
+/dsr on       启用（写 config.json，之后所有会话自动生效）
+/dsr off      停用
+/dsr status   查看状态 + 当前模型 + 会话轮次
+```
+
+默认关闭，按需启用。`/model` 切换模型自动跟随路由（flash ↔ pro 即时切换，其他模型零干扰）。
+
+## 机制
+
+`before_agent_start` 事件每轮触发：
+
+```
+用户提交 prompt
+  → ctx.model.id 读取当前模型
+  → isDeepSeekModel 闸门（非 deepseek 直接跳过，其他带 flash/pro 字样的模型不受影响）
+  → isFlashModel 分档
+      deepseek-v4-flash → WEAK_FLASH（重锚）
+      deepseek-v4-pro   → WEAK_PRO（轻量）
+  → systemPrompt 追加 persona + 注入 dsr-guide 引导消息
+```
+
+- **persona 注入**：每轮追加到 system prompt（链式，不覆盖现有 AGENTS.md/工具描述）
+- **近场引导**：`dsr-guide` custom message 紧跟用户消息（缓存中性），前 2 轮按任务复杂度选 GUIDE_WEAK/GUIDE_DEEP（`isComplexTask`：长度 > 120 或架构措辞），第 3 轮起 GUIDE_BOOST 重分类
+- **寒暄检测**：`isChitChat` 命中则整轮不注入
+
+## 文件
+
+| 文件 | 说明 |
+|---|---|
+| `index.ts` | 扩展入口：命令注册 + before_agent_start 钩子 + config 持久化 |
+| `personas.ts` | persona 与引导文本 + 判定函数（isFlashModel/isComplexTask/isChitChat 等） |
+| `config.json` | 开关状态（运行时生成，已 gitignore） |
+
+## 来源与致谢
+
+机制与文本移植自：
+
+- [dsh-routing-suite](https://github.com/yjh051108/dsh-routing-suite)（router-standard v0.3.0 + mode-boost v0.1.0，P1-P24 实测）
+- [v4-flash-godmode-opencode-go](https://github.com/SheberDavid/v4-flash-godmode-opencode-go)（WEAK_FLASH 的 opencode-go 适配版）
+- [dsh-router-standard](https://github.com/yjh051108/dsh-router-standard)（论文与实验数据）
+
+均为 MIT 许可。
+
+## License
+
+MIT
