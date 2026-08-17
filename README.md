@@ -14,13 +14,25 @@
 
 ## 安装
 
+本仓库是标准 pi package（`package.json` 的 `pi.extensions` manifest），推荐直接从 Git 安装：
+
 ```bash
-# 复制到 pi 全局扩展目录（或任意 data/agent/extensions 下的同名目录）
-cp -r deepseek-router $PI_CODING_AGENT_DIR/extensions/
-# 重启 pi
+# 用户级安装
+pi install git:github.com/moonskycake/opencodego_pi_dsr_test
+
+# 或项目级安装（写入 .pi/settings.json，可随仓库共享）
+pi install -l git:github.com/moonskycake/opencodego_pi_dsr_test
 ```
 
-零 npm 依赖，只用 Node 内置模块 + pi 类型导入，跨平台（Windows/macOS/Linux）直接复制即用。
+手动方式（备选）：
+
+```bash
+# 在仓库根目录执行
+mkdir -p "$PI_CODING_AGENT_DIR/extensions/deepseek-router"
+cp index.ts personas.ts README.md LICENSE "$PI_CODING_AGENT_DIR/extensions/deepseek-router/"
+```
+
+安装后执行 `/reload` 或重启 pi。**包安装与手动复制只能选一种**；如果已有 `$PI_CODING_AGENT_DIR/extensions/deepseek-router/` 手动副本，改用 `pi install` 前先移除该副本，避免重复注册 `/dsr`。扩展零运行时 npm 依赖，只用 Node 内置模块 + pi 类型导入。
 
 ## 使用
 
@@ -48,10 +60,10 @@ cp -r deepseek-router $PI_CODING_AGENT_DIR/extensions/
   → systemPrompt 追加 persona + 注入 dsr-guide 引导消息
 ```
 
-- **persona 注入**：每轮替换 system prompt 并链式追加（`event.systemPrompt + persona`，不覆盖现有 AGENTS.md/工具描述）
+- **persona 注入**：每轮替换 system prompt 并链式追加（不覆盖现有 AGENTS.md/工具描述）；带固定 marker，重复安装/重复引用时后续实例整轮让位，避免 persona 与 guide 双重注入
 - **近场引导**：`dsr-guide` custom message 紧跟用户消息（缓存中性），前 2 轮按任务复杂度选 GUIDE_WEAK/GUIDE_DEEP（`isComplexTask`：长度 > 120 或架构措辞），第 3 轮起 GUIDE_BOOST 重分类
 - **寒暄检测**：`isChitChat` 命中则整轮不注入，且不消耗 turn 计数（首个寒暄后，下一条真实任务仍按首轮处理）
-- **resume-safe**：轮次在 `session_start` 时从会话分支播种（真实 user 消息计数），resume/fork 会话继承历史轮次；锚定只在分支无 assistant 消息的新会话首轮触发，中途会话不会被误剥
+- **branch-safe**：轮次在 `session_start` 时从当前分支的非寒暄 user 消息播种；resume/fork 继承历史任务轮次，`session_tree` 后按新分支重建；锚定只在分支无 assistant 消息的新会话首轮触发
 
 ### 首轮锚定（anchor）
 
@@ -66,8 +78,10 @@ cp -r deepseek-router $PI_CODING_AGENT_DIR/extensions/
 
 | 文件 | 说明 |
 |---|---|
-| `index.ts` | 扩展入口：命令注册 + before_agent_start/before_provider_request 钩子 + config 持久化 |
+| `index.ts` | 扩展入口：命令注册 + 路由/锚定/分支状态钩子 + config 持久化 |
 | `personas.ts` | persona 与引导文本 + 判定函数（isFlashModel/isComplexTask/isChitChat 等） |
+| `package.json` | 标准 pi package manifest（`pi.extensions`） |
+| `verify.mjs` | 无需真实模型调用的逻辑验证脚本 |
 | `config.json` | 开关状态（enabled + anchorMode，运行时生成，已 gitignore） |
 
 ## 来源与致谢

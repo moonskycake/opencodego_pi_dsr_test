@@ -40,6 +40,8 @@ import {
 } from "./personas";
 
 const CONFIG_PATH = fileURLToPath(new URL("./config.json", import.meta.url));
+/** 同一 hook 链检测重复加载；不进入 Minimal-exact 锚定轮。 */
+const PERSONA_MARKER = "# Reasoning-mode persona (deepseek-router)";
 
 /** provider payload 中本扩展关心的字段。 */
 interface ProviderPayload {
@@ -95,11 +97,31 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  /** 分支里真实 user 消息数（dsr-guide 等 custom_message 条目不计入）。 */
-  function countUserTurns(ctx: ExtensionContext): number {
-    return ctx.sessionManager
-      .getBranch()
-      .filter((e) => e.type === "message" && e.message.role === "user").length;
+  /** 从 user message content 提取文本；图片等非文本块不参与寒暄判定。 */
+  function messageText(content: unknown): string {
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        const text = (part as { text?: unknown } | null)?.text;
+        return typeof text === "string" ? text : "";
+      })
+      .join(" ");
+  }
+
+  /** 分支里的真实任务轮数：custom_message 不计，历史寒暄也不消耗锚定窗口。 */
+  function countTaskTurns(ctx: ExtensionContext): number {
+    return ctx.sessionManager.getBranch().filter((entry) => {
+      if (entry.type !== "message" || entry.message.role !== "user") return false;
+      return !isChitChat(messageText(entry.message.content));
+    }).length;
+  }
+
+  function rebuildTurnState(ctx: ExtensionContext): void {
+    const sessionId = ctx.sessionManager.getSessionId();
+    pendingAnchor.delete(sessionId);
+    turnCount.set(sessionId, countTaskTurns(ctx));
   }
 
   /** 分支里是否已有 assistant 消息（think1 已落地 / resume / fork 的历史）。 */
@@ -152,13 +174,18 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── 状态恢复（重启/新会话自动生效） ─────────────────────────
-  // turnCount 从 durable 分支播种：resume/fork 会话继承历史轮次（resume-safe），
-  // 锚定窗口（turn===0）只留给真正的新会话首轮。
+  // turnCount 从 durable 分支播种：resume/fork 会话继承历史任务轮次，
+  // 历史寒暄不计；锚定窗口（turn===0）留给真正的首个任务轮。
   pi.on("session_start", async (_event, ctx) => {
     loadConfig();
     turnCount.clear();
     pendingAnchor.clear();
-    turnCount.set(ctx.sessionManager.getSessionId(), countUserTurns(ctx));
+    rebuildTurnState(ctx);
+  });
+
+  // /tree 切换不会触发 session_start；按当前分支重建轮次，避免沿用旧分支状态。
+  pi.on("session_tree", async (_event, ctx) => {
+    rebuildTurnState(ctx);
   });
 
   // ── 核心：persona + 近场引导注入 ───────────────────────────
@@ -166,6 +193,10 @@ export default function (pi: ExtensionAPI) {
     if (!enabled) return;
     const modelId = ctx.model?.id ?? "";
     if (!isDeepSeekModel(modelId)) return; // 只路由 DeepSeek，其他模型零干扰
+    // 重复安装/重复引用时，第一个实例已写 marker，后续实例整轮让位，
+    // 避免 persona 与 dsr-guide 双重注入。Minimal-exact 锚定轮不带 marker，
+    // 但重复执行其替换/过滤操作是幂等的。
+    if (event.systemPrompt.includes(PERSONA_MARKER)) return;
 
     const sessionId = ctx.sessionManager.getSessionId();
     const turn = turnCount.get(sessionId) ?? 0;
@@ -197,7 +228,7 @@ export default function (pi: ExtensionAPI) {
         : GUIDE_BOOST;
 
     return {
-      systemPrompt: event.systemPrompt + "\n\n" + persona,
+      systemPrompt: `${event.systemPrompt}\n\n${PERSONA_MARKER}\n${persona}`,
       message: { customType: "dsr-guide", content: guide, display: false },
     };
   });

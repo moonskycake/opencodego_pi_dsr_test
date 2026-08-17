@@ -1,0 +1,39 @@
+{
+  "name": "pi-deepseek-router-opencode-go",
+  "version": "0.1.0",
+  "description": "DeepSeek Flash/Pro reasoning-mode routing for Pi with near-field guidance and optional first-request Minimal anchoring.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "deepseek",
+    "routing",
+    "reasoning",
+    "opencode-go"
+  ],
+  "type": "module",
+  "license": "MIT",
+  "author": "moonskycake",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/moonskycake/opencodego_pi_dsr_test.git"
+  },
+  "files": [
+    "index.ts",
+    "personas.ts",
+    "verify.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node verify.mjs",
+    "verify": "node verify.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
