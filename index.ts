@@ -13,10 +13,17 @@
  * 使用：
  *  /dsr on     启用（写 config.json，之后所有会话自动生效）
  *  /dsr off    停用
- *  /dsr status 查看状态 + 当前模型 + 轮次
+ *  /dsr anchor on  启用首轮锚定（Minimal persona + 首轮工具面收窄 read/bash）
+ *  /dsr status 查看状态 + 当前模型 + 会话轮次
+ *
+ * resume-safe 约定：轮次与锚定状态均从 durable 分支推导/播种——
+ *   - turnCount 在 session_start 时用分支里的真实 user 消息数播种，
+ *     resume/fork 会话继承历史轮次，不会从 0 重来
+ *   - 锚定只在「分支无 assistant 消息」的新会话首个真实任务轮触发，
+ *     resume/fork 的中途会话不会被剥成 Minimal
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
@@ -34,12 +41,39 @@ import {
 
 const CONFIG_PATH = fileURLToPath(new URL("./config.json", import.meta.url));
 
+/** provider payload 中本扩展关心的字段。 */
+interface ProviderPayload {
+  system?: unknown;
+  messages?: unknown[];
+  tools?: unknown;
+}
+
+/** 从 provider payload 的 tools 里按名字提取工具条目（复用 pi 生成的 schema，
+ *  不手写形状）：OpenAI 风格 { type:"function", function:{name,...} }，
+ *  Anthropic 风格 { name, input_schema }。找不到返回 undefined。 */
+function extractTool(tools: unknown, toolName: string): Record<string, unknown> | undefined {
+  if (!Array.isArray(tools)) return undefined;
+  for (const tool of tools) {
+    if (typeof tool !== "object" || tool === null) continue;
+    const entry = tool as Record<string, unknown>;
+    const fn = entry.function;
+    if (typeof fn === "object" && fn !== null && (fn as Record<string, unknown>).name === toolName) {
+      return entry;
+    }
+    if (entry.name === toolName && entry.input_schema && typeof entry.input_schema === "object") {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
 export default function (pi: ExtensionAPI) {
   let enabled = false;
   let anchorMode = false;
-  // 会话 id -> 真实用户消息轮次（session_start 时清空）
+  // 会话 id -> 真实用户消息轮次（session_start 从 durable 分支播种，resume/fork 继承历史）
   const turnCount = new Map<string, number>();
-  // 会话 id -> 锚定模式首轮待剥离标志（before_agent_start 置位，before_provider_request 消费）
+  // 会话 id -> 锚定轮待剥离标志（before_agent_start 置位，before_provider_request 消费，
+  // turn_end/agent_end 兜底清除，防止锚定轮异常时残留到下一轮）
   const pendingAnchor = new Map<string, boolean>();
 
   function loadConfig(): void {
@@ -59,6 +93,20 @@ export default function (pi: ExtensionAPI) {
     } catch {
       /* 只读目录时忽略，状态本次会话有效 */
     }
+  }
+
+  /** 分支里真实 user 消息数（dsr-guide 等 custom_message 条目不计入）。 */
+  function countUserTurns(ctx: ExtensionContext): number {
+    return ctx.sessionManager
+      .getBranch()
+      .filter((e) => e.type === "message" && e.message.role === "user").length;
+  }
+
+  /** 分支里是否已有 assistant 消息（think1 已落地 / resume / fork 的历史）。 */
+  function hasAssistantMessage(ctx: ExtensionContext): boolean {
+    return ctx.sessionManager
+      .getBranch()
+      .some((e) => e.type === "message" && e.message.role === "assistant");
   }
 
   // ── 开关命令 ─────────────────────────────────────────────
@@ -81,7 +129,7 @@ export default function (pi: ExtensionAPI) {
         if (arg === "on") {
           anchorMode = true;
           saveConfig();
-          ctx.ui.notify("首轮锚定模式已启用（第 1 轮 Minimal persona 剥离注入，第 2 轮起恢复）", "info");
+          ctx.ui.notify("首轮锚定模式已启用（第 1 轮 Minimal persona + read/bash 工具面，第 2 轮起恢复）", "info");
         } else if (arg === "off") {
           anchorMode = false;
           saveConfig();
@@ -98,15 +146,19 @@ export default function (pi: ExtensionAPI) {
           "info",
         );
       } else {
-        ctx.ui.notify("用法: /dsr on | off | anchor on | anchor off | status", "warn");
+        ctx.ui.notify("用法: /dsr on | off | anchor on | anchor off | status", "warning");
       }
     },
   });
 
   // ── 状态恢复（重启/新会话自动生效） ─────────────────────────
-  pi.on("session_start", async () => {
+  // turnCount 从 durable 分支播种：resume/fork 会话继承历史轮次（resume-safe），
+  // 锚定窗口（turn===0）只留给真正的新会话首轮。
+  pi.on("session_start", async (_event, ctx) => {
     loadConfig();
     turnCount.clear();
+    pendingAnchor.clear();
+    turnCount.set(ctx.sessionManager.getSessionId(), countUserTurns(ctx));
   });
 
   // ── 核心：persona + 近场引导注入 ───────────────────────────
@@ -125,12 +177,12 @@ export default function (pi: ExtensionAPI) {
 
     turnCount.set(sessionId, turn + 1);
 
-    // 锚定模式：首轮 system prompt 替换为 Minimal 句（pi 原生机制：
-    // before_agent_start 返回的 systemPrompt 替换当轮，保证生效），
-    // 同时置 pendingAnchor 让 before_provider_request 兑底剥离——
-    // 防 pi-memory 等扩展在 before_agent_start 链之后追加的内容。
+    // 锚定模式：仅「新会话首个真实任务轮」生效——分支无 assistant 消息，
+    // resume/fork 的中途会话（有历史）不会被剥成 Minimal。
+    // before_agent_start 返回 systemPrompt 替换当轮（pi 原生机制），
+    // 同时置 pendingAnchor 让 before_provider_request 兑底剥离 + 工具面收窄。
     // 第 2 轮起恢复正常注入（persona + 引导）。
-    if (anchorMode && turn === 0) {
+    if (anchorMode && turn === 0 && !hasAssistantMessage(ctx)) {
       pendingAnchor.set(sessionId, true);
       return { systemPrompt: MINIMAL_PERSONA };
     }
@@ -150,25 +202,45 @@ export default function (pi: ExtensionAPI) {
     };
   });
 
-  // ── 锚定模式：首轮把 system prompt 替换为 Minimal 句，剥离一切注入 ──
+  // ── 锚定模式：首轮把 system 剥为 Minimal 句 + 工具面收窄为 read/bash ──
   // 依赖关系：anchor 是 enabled 的子功能（主开关 → 子开关）；
   // 模型闸门由 pendingAnchor 设置路径保证（非 deepseek 不会置位）。
+  // 工具收窄复用 pi 生成的工具条目（形状/描述/参数 100% 一致）——这是
+  // dsh-anchored-standard 实测的决定性杠杆（Minimal 工具面 5/5 锚定，
+  // 标准 schema 11/11 落回 standard-like），仅剥 persona 不够。
   pi.on("before_provider_request", (event, ctx) => {
     if (!enabled || !anchorMode) return;
     const sessionId = ctx.sessionManager.getSessionId();
     if (!pendingAnchor.get(sessionId)) return;
     pendingAnchor.delete(sessionId); // 只处理一次（首轮）
-    const payload = event.payload as { messages?: unknown[]; system?: string } | null;
+    const payload = event.payload as ProviderPayload | null;
     if (!payload || typeof payload !== "object") return;
-    const messages = Array.isArray(payload.messages) ? payload.messages : null;
-    if (messages) {
-      for (const entry of messages) {
+
+    // 1) system 剥离：独立 system 字段 + messages 里的 system/developer 消息
+    if (typeof payload.system === "string") payload.system = MINIMAL_PERSONA;
+    if (Array.isArray(payload.messages)) {
+      for (const entry of payload.messages) {
         const e = entry as { role?: string; content?: unknown } | null;
         if (e && (e.role === "system" || e.role === "developer") && typeof e.content === "string") {
           e.content = MINIMAL_PERSONA;
         }
       }
     }
-    if (typeof payload.system === "string") payload.system = MINIMAL_PERSONA;
+
+    // 2) 工具面收窄：只留 read（+ bash，若 pi 提供了）。找不到 read 则放弃
+    //    过滤（绝不自造 pi 执行不了的工具，降级为仅 persona 锚定）。
+    const readTool = extractTool(payload.tools, "read");
+    if (readTool) {
+      const bashTool = extractTool(payload.tools, "bash");
+      payload.tools = bashTool ? [readTool, bashTool] : [readTool];
+    }
+  });
+
+  // ── 兜底清除：锚定轮若在发出请求前异常终止，防止标志残留到下一轮 ──
+  pi.on("turn_end", async () => {
+    pendingAnchor.clear();
+  });
+  pi.on("agent_end", async () => {
+    pendingAnchor.clear();
   });
 }
